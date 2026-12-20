@@ -1199,6 +1199,22 @@ pub(crate) async fn mark_wanted_completed(
     episode_id: Option<&str>,
     landed_import: bool,
 ) {
+    // A release, filename or a sibling library's mapping cannot complete
+    // this scope. Re-read the committed primary before recording coverage.
+    if landed_import {
+        let repo = &app.services.library.media_files;
+        let covered = match episode_id {
+            Some(id) => repo.list_live_media_files_for_episode_ids(title_id, &[id.to_string()]).await
+                .is_ok_and(|files| files.iter().any(|file| file.media_file.title_id == title_id
+                    && file.primary_episode_ids.iter().any(|linked| linked == id))),
+            None => repo.list_media_files_for_title(title_id).await
+                .is_ok_and(|files| files.iter().any(|file| file.title_id == title_id && file.role.is_primary())),
+        };
+        if !covered {
+            tracing::warn!(title_id, episode_id, "not completing import without an exact primary mapping");
+            return;
+        }
+    }
     let now = Utc::now().to_rfc3339();
 
     match app
