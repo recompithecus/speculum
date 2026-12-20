@@ -6,6 +6,7 @@ pub(crate) mod dynamic_config_fields;
 pub(crate) mod indexer_caps_cache;
 pub(crate) mod indexer_connection;
 pub(crate) mod indexer_error_history;
+mod retry_budget;
 pub mod tracked_downloads;
 pub(crate) mod workflow;
 
