@@ -678,6 +678,14 @@ impl AppUseCase {
         &self,
         excluded_run_ids: &[String],
     ) -> AppResult<u64> {
+        // Only called before pollers start: no automatic import can still be
+        // executing in the previous process. Durable retry claims have their
+        // own recovery path. Do not touch the downloader or redo file copies.
+        match self.services.workflow.imports.recover_stale_processing_imports(0).await {
+            Ok(count) if count > 0 => warn!(count, "interrupted automatic imports require reconciliation"),
+            Err(error) => warn!(%error, "could not reconcile interrupted automatic imports"),
+            _ => {}
+        }
         let reconciled = self
             .services
             .events
