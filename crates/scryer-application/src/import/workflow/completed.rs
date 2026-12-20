@@ -1053,7 +1053,7 @@ pub(crate) async fn run_claimed_download_cleanup(
             crate::DownloadClientObservation::Absent => {
                 let checkpoint = record.payload_checkpoint.as_deref()
                     .and_then(|checkpoint| serde_json::from_str::<serde_json::Value>(checkpoint).ok());
-                let payload_removed = checkpoint.as_ref()
+                let host_settled = checkpoint.as_ref()
                     .is_some_and(|checkpoint| checkpoint.get("payload_removed").and_then(|v| v.as_bool()) == Some(true));
                 let checkpoint_matches = checkpoint.as_ref().is_some_and(|checkpoint| {
                     checkpoint.get("download_id").and_then(|v| v.as_str()) == Some(record.download_id.to_string().as_str())
@@ -1064,7 +1064,7 @@ pub(crate) async fn run_claimed_download_cleanup(
                 // Intent is checkpointed before the request; only a request
                 // that was actually sent (marker written after the client
                 // answered) lets absence count as a completed native deletion.
-                let native_requested = checkpoint_matches && checkpoint.as_ref().is_some_and(|checkpoint|
+                let native_requested = !payload_guard::protected_job(&record.item_id) && checkpoint_matches && checkpoint.as_ref().is_some_and(|checkpoint|
                     checkpoint.get("native_remove_requested").and_then(|v| v.as_bool()) == Some(true)
                         && checkpoint.get(NATIVE_REMOVE_ATTEMPTED_KEY).and_then(|v| v.as_bool()) == Some(true));
                 let entry_only_requested = checkpoint_matches
@@ -1074,7 +1074,9 @@ pub(crate) async fn run_claimed_download_cleanup(
                 // The entry vanished while a host payload deletion was in
                 // flight (the plan and inventory are checkpointed): finish the
                 // verified deletion from that checkpoint, then settle.
-                let host_payload_in_flight = !payload_removed
+                let payload_removed = checkpoint_matches && host_settled
+                    && checkpoint.as_ref().is_some_and(|v| v.get("disposition").and_then(|v| v.as_str()) == Some("removed"));
+                let host_payload_in_flight = checkpoint_matches && !host_settled
                     && checkpoint.as_ref().is_some_and(|checkpoint| checkpoint.get("completed").is_some());
                 let payload_removed = if host_payload_in_flight {
                     match remove_host_payload(

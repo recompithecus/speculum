@@ -846,6 +846,7 @@ async fn reconcile_terminal_download_cleanup(
             .trim()
             .eq_ignore_ascii_case(crate::seeding_gate::TORRENT_BLACKHOLE_CLIENT_TYPE);
     let remove_data_by_state = match state {
+        TrackedDownloadState::Failed if payload_guard::protected_job(download_client_item_id) => false,
         TrackedDownloadState::Failed if manual_cleanup => true,
         TrackedDownloadState::Imported | TrackedDownloadState::ImportedSeeding => {
             !is_torrent || torrent_data_removal_allowed
@@ -865,7 +866,7 @@ async fn reconcile_terminal_download_cleanup(
     // torrent plugins) gets the host deletion before its entry is removed
     // instead: NZBGet's history removal deletes DestDir on its own.
     let client_can_delete_payload =
-        remove_data_by_state && client_deletes_its_payload(app, client_id, client_type).await;
+        remove_data_by_state && !payload_guard::protected_job(download_client_item_id) && client_deletes_its_payload(app, client_id, client_type).await;
 
     // A claimed cleanup waits while an archive or subtitle delivery of the
     // download still holds its sources. A cleanup without a claim of its own
@@ -1817,6 +1818,10 @@ fn remove_inventoried_payload_blocking(
                 entry.path
             )));
         }
+        if payload_guard::donor(std::path::Path::new(&entry.path)) {
+            retained.push(entry.path.clone());
+            continue;
+        }
         let path = target.join(&entry.path);
         if !payload_file_location_is_verified(target, &canonical_target, &path, protected_roots) {
             retained.push(entry.path.clone());
@@ -2120,6 +2125,16 @@ async fn run_host_payload_cleanup(
     plan_only: bool,
 ) -> AppResult<Option<HostPayloadStep>> {
     let client_id = client_id.trim();
+    let guarded = payload_guard::protected_job(download_client_item_id);
+    let claim = record.map(|r| (r.item_id.as_str(), r.client_id.as_str(), r.client_type.as_str(), r.tracked_state.as_str()));
+    if !payload_guard::claimed(download_client_item_id, client_id, client_type, claim)
+        || (guarded && canonical_download_id != record.map(|r| &r.download_id))
+    {
+        return Err(AppError::validation_refused(
+            crate::error_reasons::import::FILE_PAYLOAD_OWNERSHIP_UNVERIFIED,
+            "no verified import claim for this job",
+        ));
+    }
     if client_id.is_empty() {
         return Err(AppError::validation_refused(crate::error_reasons::import::DOWNLOAD_CLIENT_PAYLOAD_CLEANUP_REQUIRES_CONFIGURED_CLIENT_ID, "download client payload cleanup requires a configured client id".to_string()));
     }
@@ -2168,7 +2183,7 @@ async fn run_host_payload_cleanup(
                 .get("disposition")
                 .cloned()
                 .and_then(|value| serde_json::from_value(value).ok())
-                .unwrap_or(HostPayloadDisposition::Removed),
+                .unwrap_or(HostPayloadDisposition::Unverified),
             filesystem_checkpoint: saved
                 .get("filesystem_checkpoint")
                 .and_then(serde_json::Value::as_str)
@@ -2200,6 +2215,16 @@ async fn run_host_payload_cleanup(
     };
     if client_type == "nzbget" {
         verify_nzbget_cleanup_identity(&completed, canonical_download_id, download_client_item_id)?;
+    }
+    if guarded && (completed.client_id != client_id || completed.client_type != client_type
+        || completed.download_client_item_id != download_client_item_id
+        || completed.download_id.as_deref().is_some_and(|id|
+            scryer_domain::download_identity::DownloadId::from_wire(id).as_ref() != canonical_download_id))
+    {
+        return Err(AppError::validation_refused(
+            crate::error_reasons::import::FILE_PAYLOAD_OWNERSHIP_UNVERIFIED,
+            "completed job identity changed",
+        ));
     }
     let authoritative_completed = completed.clone();
     let config = app
@@ -2236,6 +2261,9 @@ async fn run_host_payload_cleanup(
         .collect::<AppResult<Vec<_>>>()?;
 
     let target = std::path::PathBuf::from(completed.dest_dir.trim());
+    if payload_guard::donor(&target) {
+        return Err(AppError::validation_refused(crate::error_reasons::import::PAYLOAD_PATH_UNSAFE, "protected recovery payload"));
+    }
     if !target.is_absolute() {
         return Err(AppError::validation_refused(crate::error_reasons::import::DOWNLOAD_CLIENT_PAYLOAD_PATH_INVALID, format!(
             "download client payload path must be absolute: {}",
@@ -2438,7 +2466,7 @@ async fn run_host_payload_cleanup(
                 source.as_path() == target
                     && match (*size, current_size) {
                         (Some(recorded), Some(current)) => recorded == current,
-                        _ => true,
+                        _ => !guarded,
                     }
             });
             if !size_matches {
@@ -2498,7 +2526,7 @@ async fn run_host_payload_cleanup(
                 .iter()
                 .filter(|(source, _)| source.starts_with(&target) && source.as_path() != target)
                 .collect();
-            if name_matches_release {
+            if name_matches_release && !guarded {
                 // The release's own job directory: inventory it once, then
                 // delete only what re-verifies.
                 let inventory = match saved
@@ -2578,6 +2606,9 @@ async fn run_host_payload_cleanup(
                 let canonical_target = canonical_payload_directory(&target)?;
                 let mut removed = 0usize;
                 for (source, size) in imported_here {
+                    if payload_guard::donor(source) || (guarded && size.is_none()) {
+                        continue;
+                    }
                     if !payload_file_location_is_verified(
                         &target,
                         &canonical_target,
@@ -3827,4 +3858,17 @@ mod move_import_source_cleanup_gate_tests {
         assert_eq!(result.removed, 2);
         assert!(result.directory_removed);
     }
+}
+#[test]
+fn nzbfast_restored_inventory_cannot_remove_recovery_donors() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("x.rar");
+    std::fs::write(&file, b"only copy").unwrap();
+    let mut inventory = inventory_payload_directory_blocking(root.path()).unwrap();
+    let donor = "x.rar.nzbfast-partial";
+    std::fs::rename(file, root.path().join(donor)).unwrap();
+    inventory.entries[0].path = donor.into();
+    let result = remove_inventoried_payload_blocking(root.path(), &inventory, &[]).unwrap();
+    assert_eq!(result.removed, 0);
+    assert_eq!(std::fs::read(root.path().join(donor)).unwrap(), b"only copy");
 }
