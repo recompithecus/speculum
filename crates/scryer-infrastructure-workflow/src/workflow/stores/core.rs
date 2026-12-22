@@ -1332,7 +1332,7 @@ pub async fn recover_stale_processing_imports(
         format!(
             "UPDATE imports
              SET status = 'failed',
-                 result_json = {{}},
+                 result_json = COALESCE(result_json, {{}}),
                  finished_at = {{}},
                  updated_at = {{}}
              WHERE status = 'processing'
