@@ -221,7 +221,7 @@ pub struct NoVideoImportRetryState {
 
 /// Backoff for an approved import whose execution failed (Sonarr's `Skipped`).
 /// The delay between attempts grows (see `import_execution_retry_delay`).
-/// A transient failure retries until it clears. A pass whose outcome no retry
+/// Transient failures retry until they clear, except for the NZBFast execution budget. A pass whose outcome no retry
 /// can change, and which imported nothing new, also counts toward
 /// [`IMPORT_STALLED_PASS_LIMIT`]; reaching it blocks the download until the
 /// operator retries it (see `TrackedDownload::stalled_import_passes`).
@@ -413,6 +413,14 @@ impl TrackedDownload {
             .as_ref()
             .map(|retry| retry.attempts.saturating_add(1))
             .unwrap_or(1);
+        // The first seven delays total 67m30s. Block, never fail or reacquire,
+        // so partial files and the completed job remain available for review.
+        if super::retry_budget::exhausted(&self.client_item.download_client_item_id, attempts) {
+            self.block_import_after_retry_limit(
+                "Import retry limit reached; review source and destination before retry",
+            );
+            return attempts;
+        }
         let next_retry_at = now + import_execution_retry_delay(attempts);
         self.import_execution_retry = Some(ImportExecutionRetryState {
             attempts,
@@ -5150,6 +5158,21 @@ mod tests {
         assert!(tracked.no_video_import_retry.is_none());
         assert!(tracked.import_execution_retry.is_none());
         assert!(!tracked.skip_reacquire_on_failure);
+    }
+
+    #[test]
+    fn nzbfast_retry_exhaustion_preserves_work_for_manual_review() {
+        let mut tracked = build_tracked_download("dl-1");
+        tracked.client_item.download_client_item_id = "SABnzbd_nzo_nzbfast123".into();
+        for _ in 0..7 {
+            tracked.schedule_import_execution_retry(Utc::now(), |_, _| String::new());
+            assert_eq!(tracked.state, TrackedDownloadState::ImportPending);
+        }
+        tracked.schedule_import_execution_retry(Utc::now(), |_, _| String::new());
+        assert_eq!(tracked.state, TrackedDownloadState::ImportBlocked);
+        assert!(tracked.import_execution_retry.is_none());
+        tracked.reset_for_import_retry();
+        assert_eq!(tracked.state, TrackedDownloadState::ImportPending);
     }
 
     #[test]
